@@ -41,7 +41,6 @@ using namespace diff_planner;
 
 int main(int argc, char **argv)
 {
-
   ros::init(argc, argv, "diff_planner_node");
   ros::NodeHandle nh("~");
 

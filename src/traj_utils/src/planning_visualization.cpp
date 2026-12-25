@@ -1,19 +1,127 @@
 #include <traj_utils/planning_visualization.h>
 
+#include <cmath>
+#include <string>
+
 using std::cout;
 using std::endl;
 namespace diff_planner
 {
+namespace
+{
+constexpr double kSfcEps = 1e-4;
+
+bool pointInHPoly(const Eigen::Matrix<double, Eigen::Dynamic, 4> &hPoly,
+                  const Eigen::Vector3d &p, const double eps)
+{
+  for (int i = 0; i < hPoly.rows(); ++i)
+  {
+    if (hPoly(i, 0) * p(0) + hPoly(i, 1) * p(1) + hPoly(i, 2) * p(2) + hPoly(i, 3) > eps)
+      return false;
+  }
+  return true;
+}
+
+double planeDist(const Eigen::RowVector4d &plane, const Eigen::Vector3d &p)
+{
+  return std::abs(plane(0) * p(0) + plane(1) * p(1) + plane(2) * p(2) + plane(3));
+}
+
+bool solvePlaneTriple(const Eigen::RowVector4d &p0, const Eigen::RowVector4d &p1,
+                      const Eigen::RowVector4d &p2, Eigen::Vector3d &v)
+{
+  Eigen::Matrix3d A;
+  A.row(0) = p0.head<3>();
+  A.row(1) = p1.head<3>();
+  A.row(2) = p2.head<3>();
+  if (std::abs(A.determinant()) < 1e-9)
+    return false;
+  Eigen::Vector3d b(-p0(3), -p1(3), -p2(3));
+  v = A.colPivHouseholderQr().solve(b);
+  return v.allFinite();
+}
+
+bool enumeratePolytopeVertices(const Eigen::Matrix<double, Eigen::Dynamic, 4> &hPoly,
+                               std::vector<Eigen::Vector3d> &verts)
+{
+  verts.clear();
+  const int n = static_cast<int>(hPoly.rows());
+  if (n < 4)
+    return false;
+
+  for (int i = 0; i < n; ++i)
+  {
+    for (int j = i + 1; j < n; ++j)
+    {
+      for (int k = j + 1; k < n; ++k)
+      {
+        Eigen::Vector3d v;
+        if (!solvePlaneTriple(hPoly.row(i), hPoly.row(j), hPoly.row(k), v))
+          continue;
+        if (!pointInHPoly(hPoly, v, kSfcEps))
+          continue;
+
+        bool duplicated = false;
+        for (const auto &u : verts)
+        {
+          if ((u - v).norm() < kSfcEps)
+          {
+            duplicated = true;
+            break;
+          }
+        }
+        if (!duplicated)
+          verts.push_back(v);
+      }
+    }
+  }
+  return verts.size() >= 4;
+}
+
+int sharedFaceCount(const Eigen::Matrix<double, Eigen::Dynamic, 4> &hPoly,
+                    const Eigen::Vector3d &a, const Eigen::Vector3d &b)
+{
+  int count = 0;
+  for (int f = 0; f < hPoly.rows(); ++f)
+  {
+    if (planeDist(hPoly.row(f), a) < kSfcEps && planeDist(hPoly.row(f), b) < kSfcEps)
+      ++count;
+  }
+  return count;
+}
+
+Eigen::Vector4d sfcPolyColor(const int idx, const int total)
+{
+  const double hue = (total <= 1) ? 0.58 : static_cast<double>(idx) / total;
+  const double r = 0.5 + 0.5 * std::cos(6.28318 * (hue + 0.0));
+  const double g = 0.5 + 0.5 * std::cos(6.28318 * (hue + 0.33));
+  const double b = 0.5 + 0.5 * std::cos(6.28318 * (hue + 0.67));
+  return Eigen::Vector4d(r, g, b, 0.85);
+}
+
+geometry_msgs::Point toRosPoint(const Eigen::Vector3d &p)
+{
+  geometry_msgs::Point pt;
+  pt.x = p(0);
+  pt.y = p(1);
+  pt.z = p(2);
+  return pt;
+}
+}  // namespace
   PlanningVisualization::PlanningVisualization(ros::NodeHandle &nh)
   {
     node = nh;
 
     goal_point_pub = nh.advertise<visualization_msgs::Marker>("goal_point", 2);
     global_list_pub = nh.advertise<visualization_msgs::Marker>("global_list", 2);
+    guide_path_pub = nh.advertise<visualization_msgs::Marker>("guide_path", 2);
+    start_inner_target_pts_pub = nh.advertise<visualization_msgs::Marker>("start_inner_target_pts", 2);
     init_list_pub = nh.advertise<visualization_msgs::Marker>("init_list", 2);
     optimal_list_pub = nh.advertise<visualization_msgs::Marker>("optimal_list", 2);
     failed_list_pub = nh.advertise<visualization_msgs::Marker>("failed_list", 2);
     a_star_list_pub = nh.advertise<visualization_msgs::Marker>("a_star_list", 20);
+    a_star_split_path_pub = nh.advertise<visualization_msgs::Marker>("a_star_split_path", 2);
+    sfc_corridor_pub = nh.advertise<visualization_msgs::MarkerArray>("sfc_corridor", 2);
 
     // intermediate_pt0_pub = nh.advertise<visualization_msgs::Marker>("pt0_dur_opt", 10);
     // intermediate_grad0_pub = nh.advertise<visualization_msgs::MarkerArray>("grad0_dur_opt", 10);
@@ -174,6 +282,47 @@ namespace diff_planner
     displayMarkerList(global_list_pub, init_pts, scale, color, id);
   }
 
+  void PlanningVisualization::displayGuidePathList(const vector<Eigen::Vector3d> &guide_pts,
+                                                   const double scale, int id)
+  {
+    Eigen::Vector4d color(1.0, 0.55, 0.0, 1.0);
+    displayMarkerList(guide_path_pub, guide_pts, scale, color, id);
+  }
+
+  void PlanningVisualization::displayStartInnerTargetPts(const vector<Eigen::Vector3d> &inner_pts,
+                                                         const double scale, int id)
+  {
+    if (start_inner_target_pts_pub.getNumSubscribers() == 0)
+      return;
+
+    Eigen::Vector4d color(1.0, 0.0, 1.0, 1.0);
+    displayMarkerList(start_inner_target_pts_pub, inner_pts, scale, color, id);
+
+    visualization_msgs::Marker text;
+    text.header.frame_id = "world";
+    text.header.stamp = ros::Time::now();
+    text.ns = "start_inner_target_pts_idx";
+    text.id = id + 2000;
+    text.type = visualization_msgs::Marker::TEXT_VIEW_FACING;
+    text.action = visualization_msgs::Marker::ADD;
+    text.pose.orientation.w = 1.0;
+    text.scale.z = scale * 1.2;
+    text.color.r = 1.0;
+    text.color.g = 1.0;
+    text.color.b = 1.0;
+    text.color.a = 1.0;
+
+    for (size_t i = 0; i < inner_pts.size(); ++i)
+    {
+      text.id = static_cast<int>(id + 2000 + i);
+      text.pose.position.x = inner_pts[i](0);
+      text.pose.position.y = inner_pts[i](1);
+      text.pose.position.z = inner_pts[i](2) + scale * 0.8;
+      text.text = std::to_string(i);
+      start_inner_target_pts_pub.publish(text);
+    }
+  }
+
   void PlanningVisualization::displayMultiInitPathList(vector<vector<Eigen::Vector3d>> init_trajs, const double scale)
   {
 
@@ -280,6 +429,29 @@ namespace diff_planner
     displayMarkerList(failed_list_pub, list, 0.15, color, id);
   }
 
+  void PlanningVisualization::displayOptPolyJunctionList(const vector<Eigen::Vector3d> &junc_pts,
+                                                         const bool success, int id)
+  {
+    ros::Publisher &pub = success ? optimal_list_pub : failed_list_pub;
+    if (pub.getNumSubscribers() == 0)
+      return;
+
+    const Eigen::Vector4d color = success ? Eigen::Vector4d(1.0, 0.85, 0.0, 1.0)
+                                          : Eigen::Vector4d(1.0, 0.45, 0.0, 1.0);
+    displayMarkerList(pub, junc_pts, 0.22, color, id + 500);
+  }
+
+  void PlanningVisualization::displayOptResult(const Eigen::MatrixXd &cstr_pts,
+                                               const vector<Eigen::Vector3d> &junc_pts,
+                                               const bool success, int id)
+  {
+    if (success)
+      displayOptimalList(cstr_pts, id);
+    else
+      displayFailedList(cstr_pts, id);
+    displayOptPolyJunctionList(junc_pts, success, id);
+  }
+
   void PlanningVisualization::displayAStarList(std::vector<std::vector<Eigen::Vector3d>> a_star_paths, int id /* = Eigen::Vector4d(0.5,0.5,0,1)*/)
   {
 
@@ -305,6 +477,21 @@ namespace diff_planner
       displayMarkerList(a_star_list_pub, list, scale, color, id + i); // real ids used: [ id ~ id+a_star_paths.size() ]
       i++;
     }
+  }
+
+  void PlanningVisualization::displayAStarSplitPaths(const vector<Eigen::Vector3d> &corridor_pts,
+                                                     const vector<Eigen::Vector3d> &no_corridor_pts,
+                                                     const double scale, int id)
+  {
+    if (a_star_split_path_pub.getNumSubscribers() == 0)
+      return;
+
+    const Eigen::Vector4d corridor_color(0.0, 0.85, 1.0, 1.0);
+    const Eigen::Vector4d no_corridor_color(1.0, 0.9, 0.1, 1.0);
+    if (corridor_pts.size() >= 2)
+      displayMarkerList(a_star_split_path_pub, corridor_pts, scale, corridor_color, id);
+    if (no_corridor_pts.size() >= 2)
+      displayMarkerList(a_star_split_path_pub, no_corridor_pts, scale, no_corridor_color, id + 2);
   }
 
   void PlanningVisualization::displayArrowList(ros::Publisher &pub, const vector<Eigen::Vector3d> &list, double scale, Eigen::Vector4d color, int id)
@@ -389,6 +576,154 @@ namespace diff_planner
       displayArrowList(intermediate_grad_swarm_pub, arrow_, 0.02, color, id);
     }
     
+  }
+
+  void PlanningVisualization::displaySfcCorridor(
+      const std::vector<Eigen::Matrix<double, Eigen::Dynamic, 4>> &hPolys,
+      const std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>> &seed_lines,
+      const Eigen::MatrixXd &waypoint_attractors,
+      int id)
+  {
+    ROS_INFO("displaySfcCorridor1");
+    visualization_msgs::MarkerArray array;
+    visualization_msgs::Marker clear_marker;
+    clear_marker.header.frame_id = "world";
+    clear_marker.header.stamp = ros::Time::now();
+    clear_marker.ns = "sfc_corridor";
+    clear_marker.id = 0;
+    clear_marker.action = visualization_msgs::Marker::DELETEALL;
+    array.markers.push_back(clear_marker);
+
+    int marker_id = id;
+    const int poly_total = static_cast<int>(hPolys.size());
+    ROS_INFO("displaySfcCorridor2");
+    for (int pi = 0; pi < poly_total; ++pi)
+    {
+      const auto &hPoly = hPolys[pi];
+      if (hPoly.rows() < 4 || !hPoly.allFinite())
+        continue;
+
+      std::vector<Eigen::Vector3d> verts;
+      if (!enumeratePolytopeVertices(hPoly, verts))
+      {
+        ROS_WARN("[PlanningVisualization] SFC poly %d vertex enumeration failed", pi);
+        continue;
+      }
+
+      const Eigen::Vector4d color = sfcPolyColor(pi, poly_total);
+
+      visualization_msgs::Marker edge_marker;
+      edge_marker.header.frame_id = "world";
+      edge_marker.header.stamp = ros::Time::now();
+      edge_marker.ns = "sfc_corridor/edge";
+      edge_marker.id = marker_id++;
+      edge_marker.type = visualization_msgs::Marker::LINE_LIST;
+      edge_marker.action = visualization_msgs::Marker::ADD;
+      edge_marker.pose.orientation.w = 1.0;
+      edge_marker.scale.x = 0.05;
+      edge_marker.color.r = color(0);
+      edge_marker.color.g = color(1);
+      edge_marker.color.b = color(2);
+      edge_marker.color.a = color(3);
+
+      for (size_t a = 0; a < verts.size(); ++a)
+      {
+        for (size_t b = a + 1; b < verts.size(); ++b)
+        {
+          if (sharedFaceCount(hPoly, verts[a], verts[b]) < 2)
+            continue;
+          edge_marker.points.push_back(toRosPoint(verts[a]));
+          edge_marker.points.push_back(toRosPoint(verts[b]));
+        }
+      }
+      if (!edge_marker.points.empty())
+        array.markers.push_back(edge_marker);
+
+      visualization_msgs::Marker mesh_marker;
+      mesh_marker.header.frame_id = "world";
+      mesh_marker.header.stamp = ros::Time::now();
+      mesh_marker.ns = "sfc_corridor/mesh";
+      mesh_marker.id = marker_id++;
+      mesh_marker.type = visualization_msgs::Marker::TRIANGLE_LIST;
+      mesh_marker.action = visualization_msgs::Marker::ADD;
+      mesh_marker.pose.orientation.w = 1.0;
+      mesh_marker.scale.x = 1.0;
+      mesh_marker.scale.y = 1.0;
+      mesh_marker.scale.z = 1.0;
+      mesh_marker.color.r = color(0);
+      mesh_marker.color.g = color(1);
+      mesh_marker.color.b = color(2);
+      mesh_marker.color.a = 0.15;
+
+      Eigen::Vector3d center = Eigen::Vector3d::Zero();
+      for (const auto &v : verts)
+        center += v;
+      center /= static_cast<double>(verts.size());
+
+      for (size_t a = 0; a < verts.size(); ++a)
+      {
+        for (size_t b = a + 1; b < verts.size(); ++b)
+        {
+          if (sharedFaceCount(hPoly, verts[a], verts[b]) < 2)
+            continue;
+          mesh_marker.points.push_back(toRosPoint(center));
+          mesh_marker.points.push_back(toRosPoint(verts[a]));
+          mesh_marker.points.push_back(toRosPoint(verts[b]));
+        }
+      }
+      if (!mesh_marker.points.empty())
+        array.markers.push_back(mesh_marker);
+    }
+
+    if (!seed_lines.empty())
+    {
+      visualization_msgs::Marker seed_marker;
+      seed_marker.header.frame_id = "world";
+      seed_marker.header.stamp = ros::Time::now();
+      seed_marker.ns = "sfc_corridor/seed";
+      seed_marker.id = marker_id++;
+      seed_marker.type = visualization_msgs::Marker::LINE_LIST;
+      seed_marker.action = visualization_msgs::Marker::ADD;
+      seed_marker.pose.orientation.w = 1.0;
+      seed_marker.scale.x = 0.08;
+      seed_marker.color.r = 1.0;
+      seed_marker.color.g = 0.85;
+      seed_marker.color.b = 0.0;
+      seed_marker.color.a = 1.0;
+
+      for (const auto &line : seed_lines)
+      {
+        seed_marker.points.push_back(toRosPoint(line.first));
+        seed_marker.points.push_back(toRosPoint(line.second));
+      }
+      array.markers.push_back(seed_marker);
+    }
+
+    if (waypoint_attractors.cols() > 0)
+    {
+      visualization_msgs::Marker wp_marker;
+      wp_marker.header.frame_id = "world";
+      wp_marker.header.stamp = ros::Time::now();
+      wp_marker.ns = "sfc_corridor/waypoint";
+      wp_marker.id = marker_id++;
+      wp_marker.type = visualization_msgs::Marker::SPHERE_LIST;
+      wp_marker.action = visualization_msgs::Marker::ADD;
+      wp_marker.pose.orientation.w = 1.0;
+      wp_marker.scale.x = 0.18;
+      wp_marker.scale.y = 0.18;
+      wp_marker.scale.z = 0.18;
+      wp_marker.color.r = 1.0;
+      wp_marker.color.g = 0.0;
+      wp_marker.color.b = 1.0;
+      wp_marker.color.a = 0.9;
+
+      for (int i = 0; i < waypoint_attractors.cols(); ++i)
+        wp_marker.points.push_back(toRosPoint(waypoint_attractors.col(i)));
+      array.markers.push_back(wp_marker);
+    }
+    ROS_INFO("displaySfcCorridor3");
+
+    sfc_corridor_pub.publish(array);
   }
 
   // PlanningVisualization::

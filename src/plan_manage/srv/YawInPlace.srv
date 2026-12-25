@@ -1,0 +1,8 @@
+# Absolute yaw in the world frame, radians. Rotation follows the shortest arc.
+float64 target_yaw
+# rad/s. Zero selects manager/max_yaw_rate; positive values cannot exceed it.
+float64 max_yaw_rate
+---
+# Acceptance only; completion is reported on planning/yaw_in_place_status.
+bool accepted
+string message

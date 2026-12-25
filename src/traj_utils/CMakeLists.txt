@@ -22,6 +22,8 @@ add_message_files(
   DataDisp.msg
   PolyTraj.msg
   MINCOTraj.msg
+  YawInPlace.msg
+  YawInPlaceStatus.msg
   )
   
 # Generate added messages and services with any dependencies listed here
@@ -34,7 +36,7 @@ generate_messages(
 catkin_package(
  INCLUDE_DIRS include
  LIBRARIES traj_utils 
- CATKIN_DEPENDS message_runtime
+ CATKIN_DEPENDS message_runtime std_msgs geometry_msgs
 #  DEPENDS system_lib
 )
 
@@ -51,5 +53,22 @@ add_library( traj_utils
     src/planning_visualization.cpp 
     )
 target_link_libraries( traj_utils
-    ${catkin_LIBRARIES} 
-    )  
+    ${catkin_LIBRARIES}
+    )
+
+#############
+## Install ##
+#############
+
+install(TARGETS traj_utils
+  ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+  LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+  RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
+
+install(DIRECTORY include/
+  DESTINATION ${CATKIN_GLOBAL_INCLUDE_DESTINATION}
+  FILES_MATCHING
+    PATTERN "*.h"
+    PATTERN "*.hpp"
+)

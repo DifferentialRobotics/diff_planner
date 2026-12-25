@@ -1,14 +1,136 @@
 #include "optimizer/poly_traj_optimizer.h"
+#include <array>
+#include <corridor_gen/geometry_utils.h>
+#include <corridor_gen/types.hpp>
+#include <visualization_msgs/MarkerArray.h>
 
 using namespace std;
 
-#define VERBOSE_OUTPUT false
+#define VERBOSE_OUTPUT true
 #define PRINTF_COND(STR, ...) \
   if (VERBOSE_OUTPUT)         \
   printf(STR, __VA_ARGS__)
 
 namespace diff_planner
 {
+  namespace
+  {
+    bool smoothedL1(const double x, const double mu, double &f, double &df)
+    {
+      if (x < 0.0)
+        return false;
+      if (x > mu)
+      {
+        f = x - 0.5 * mu;
+        df = 1.0;
+        return true;
+      }
+      const double xdmu = x / mu;
+      const double sqrxdmu = xdmu * xdmu;
+      const double mumxd2 = mu - 0.5 * x;
+      f = mumxd2 * sqrxdmu * xdmu;
+      df = sqrxdmu * ((-0.5) * xdmu + 3.0 * mumxd2 / mu);
+      return true;
+    }
+
+    ros::Publisher g_segment_ids_vis_pub;
+    bool g_segment_ids_vis_pub_ready = false;
+
+    void ensureSegmentIdsVisPub(ros::NodeHandle &nh)
+    {
+      if (!g_segment_ids_vis_pub_ready)
+      {
+        g_segment_ids_vis_pub = nh.advertise<visualization_msgs::MarkerArray>("segment_ids_vis", 1);
+        g_segment_ids_vis_pub_ready = true;
+      }
+    }
+
+    void visualizeSegmentIds(const Eigen::MatrixXd &init_points,
+                             const std::vector<std::pair<int, int>> &segment_ids)
+    {
+      if (!g_segment_ids_vis_pub_ready || g_segment_ids_vis_pub.getNumSubscribers() <= 0)
+        return;
+
+      visualization_msgs::MarkerArray mkr_arr;
+      visualization_msgs::Marker clear;
+      clear.header.frame_id = "world";
+      clear.header.stamp = ros::Time::now();
+      clear.ns = "segment_ids";
+      clear.action = visualization_msgs::Marker::DELETEALL;
+      mkr_arr.markers.push_back(clear);
+
+      static const std::array<std::array<float, 3>, 6> palette = {{
+          {1.f, 0.2f, 0.2f}, {0.2f, 1.f, 0.2f}, {0.2f, 0.6f, 1.f},
+          {1.f, 1.f, 0.2f}, {1.f, 0.2f, 1.f}, {0.2f, 1.f, 1.f}}};
+
+      int marker_id = 0;
+      for (size_t si = 0; si < segment_ids.size(); ++si)
+      {
+        const int lo = std::min(segment_ids[si].first, segment_ids[si].second);
+        const int hi = std::max(segment_ids[si].first, segment_ids[si].second);
+        const auto &rgb = palette[si % palette.size()];
+
+        std_msgs::ColorRGBA color;
+        color.r = rgb[0];
+        color.g = rgb[1];
+        color.b = rgb[2];
+        color.a = 0.95f;
+
+        visualization_msgs::Marker spheres;
+        spheres.header.frame_id = "world";
+        spheres.header.stamp = ros::Time::now();
+        spheres.ns = "segment_ids";
+        spheres.id = marker_id++;
+        spheres.type = visualization_msgs::Marker::SPHERE_LIST;
+        spheres.action = visualization_msgs::Marker::ADD;
+        spheres.pose.orientation.w = 1.0;
+        spheres.scale.x = 0.12;
+        spheres.scale.y = 0.12;
+        spheres.scale.z = 0.12;
+
+        visualization_msgs::Marker lines;
+        lines.header = spheres.header;
+        lines.id = marker_id++;
+        lines.type = visualization_msgs::Marker::LINE_LIST;
+        lines.action = visualization_msgs::Marker::ADD;
+        lines.pose.orientation.w = 1.0;
+        lines.scale.x = 1.14;
+
+        for (int j = lo; j <= hi; ++j)
+        {
+          if (j < 0 || j >= init_points.cols())
+            continue;
+
+          geometry_msgs::Point p;
+          p.x = init_points(0, j);
+          p.y = init_points(1, j);
+          p.z = init_points(2, j);
+          spheres.points.push_back(p);
+          spheres.colors.push_back(color);
+
+          if (j > lo)
+          {
+            geometry_msgs::Point p_prev;
+            p_prev.x = init_points(0, j - 1);
+            p_prev.y = init_points(1, j - 1);
+            p_prev.z = init_points(2, j - 1);
+            lines.points.push_back(p_prev);
+            lines.points.push_back(p);
+            lines.colors.push_back(color);
+            lines.colors.push_back(color);
+          }
+        }
+
+        if (!spheres.points.empty())
+          mkr_arr.markers.push_back(spheres);
+        if (!lines.points.empty())
+          mkr_arr.markers.push_back(lines);
+      }
+
+      g_segment_ids_vis_pub.publish(mkr_arr);
+    }
+  } // namespace
+
   /* main planning API */
   bool PolyTrajOptimizer::optimizeTrajectory(
       const Eigen::MatrixXd &iniState, const Eigen::MatrixXd &finState,
@@ -99,9 +221,23 @@ namespace diff_planner
           }
           else if (finelyCheckAndSetConstraintPoints(segments_nouse, jerkOpt_, false) == CHK_RET::OBS_FREE)
           {
-
             flag_success = true;
             PRINTF_COND("\033[32miter=%d,time(ms)=%5.3f,total_t(ms)=%5.3f,cost=%5.3f\n\033[0m", iter_num_, time_ms, total_time_ms, final_cost);
+            ROS_INFO("free start_pt: (%.2f, %.2f, %.2f) collided: %d", jerkOpt_.getTraj().getPos(0.0).x(), jerkOpt_.getTraj().getPos(0.0).y(), jerkOpt_.getTraj().getPos(0.0).z(),
+                    (int)(grid_map_->getOccupancy(jerkOpt_.getTraj().getPos(0.0))));
+            // double max_sfc_violation = 0.0;
+            // if (use_corridor_unknown_avoid_ && wei_sfc_corridor_ > 0.0  && !checkSfcCorridorFeasibility(jerkOpt_, max_sfc_violation))
+            // {
+            //   flag_still_unsafe = true;
+            //   restart_nums++;
+            //   PRINTF_COND("\033[32miter=%d,time(ms)=%5.3f, SFC corridor violated (max=%.3f > tol=%.3f), keep optimizing\n\033[0m",
+            //               iter_num_, time_ms, max_sfc_violation, sfc_corridor_violation_tol_);
+            // }
+            // else
+            // {
+            //   flag_success = true;
+            //   PRINTF_COND("\033[32miter=%d,time(ms)=%5.3f,total_t(ms)=%5.3f,cost=%5.3f\n\033[0m", iter_num_, time_ms, total_time_ms, final_cost);
+            // }
           }
           else
           {
@@ -109,6 +245,8 @@ namespace diff_planner
             flag_still_unsafe = true;
             restart_nums++;
             PRINTF_COND("\033[32miter=%d,time(ms)=%5.3f, fine check collided, keep optimizing\n\033[0m", iter_num_, time_ms);
+            ROS_INFO("collied start_pt: (%.2f, %.2f, %.2f) collided: %d", jerkOpt_.getTraj().getPos(0.0).x(), jerkOpt_.getTraj().getPos(0.0).y(), jerkOpt_.getTraj().getPos(0.0).z(),
+                    (int)(grid_map_->getOccupancy(jerkOpt_.getTraj().getPos(0.0))));
           }
         }
         else
@@ -131,102 +269,202 @@ namespace diff_planner
         ROS_WARN_COND(VERBOSE_OUTPUT, "Solver error. Return = %d, %s. Skip this planning.", result, lbfgs::lbfgs_strerror(result));
       }
 
-    } while ((flag_still_unsafe && restart_nums < 3) ||
+    } while ((flag_still_unsafe && restart_nums < 8) ||
              (flag_force_return && force_stop_type_ == STOP_FOR_REBOUND && rebound_times <= 20));
 
     return flag_success;
   }
+
+  bool PolyTrajOptimizer::checkSfcCorridorFeasibility(const poly_traj::MinJerkOpt &pt_data, double &max_violation)
+  {
+    max_violation = 0.0;
+    if (wei_sfc_corridor_ <= 0.0 || sfc_init_data_.hPolytopes.empty())
+      return true;
+
+    const int N = static_cast<int>(pt_data.get_T1().size());
+    if (sfc_init_data_.hPolyIdx.size() < N)
+      return true;
+
+    const int K = cps_num_prePiece_;
+    Eigen::Matrix<double, 6, 1> beta0;
+    double s1, s2, s3, s4, s5, step;
+
+    for (int i = 0; i < N; ++i)
+    {
+      const int poly_idx = sfc_init_data_.hPolyIdx(i);
+      if (poly_idx < 0 || poly_idx >= static_cast<int>(sfc_init_data_.hPolytopes.size()))
+        continue;
+
+      const auto &hPoly = sfc_init_data_.hPolytopes[poly_idx];
+      const Eigen::Matrix<double, 6, 3> &c = pt_data.get_b().block<6, 3>(i * 6, 0);
+      step = pt_data.get_T1()(i) / K;
+      s1 = 0.0;
+
+      for (int j = 0; j <= K; ++j)
+      {
+        s2 = s1 * s1;
+        s3 = s2 * s1;
+        s4 = s2 * s2;
+        s5 = s4 * s1;
+        beta0 << 1.0, s1, s2, s3, s4, s5;
+        const Eigen::Vector3d pos = c.transpose() * beta0;
+
+        for (int k = 0; k < hPoly.rows(); ++k)
+        {
+          const Eigen::Vector3d outerNormal = hPoly.block<1, 3>(k, 0).transpose();
+          const double violaPos = outerNormal.dot(pos) + hPoly(k, 3);
+          if (violaPos > max_violation)
+            max_violation = violaPos;
+        }
+
+        s1 += step;
+      }
+    }
+
+    return max_violation <= sfc_corridor_violation_tol_;
+  }
+
+  int PolyTrajOptimizer::getSfcPieceCount(const int trajectory_piece_num) const
+  {
+    if (!use_corridor_unknown_avoid_ || trajectory_piece_num <= 0 ||
+        sfc_init_data_.hPolytopes.empty() ||
+        sfc_init_data_.hPolyIdx.size() < trajectory_piece_num)
+      return 0;
+
+    int piece_count = 0;
+    for (int i = 0; i < trajectory_piece_num; ++i)
+    {
+      const int poly_idx = sfc_init_data_.hPolyIdx(i);
+      if (poly_idx < 0 || poly_idx >= static_cast<int>(sfc_init_data_.hPolytopes.size()))
+        break;
+      ++piece_count;
+    }
+    return piece_count;
+  }
+
+  double PolyTrajOptimizer::getSfcTrajectoryDuration(const poly_traj::Trajectory &traj) const
+  {
+    const int sfc_piece_count = getSfcPieceCount(traj.getPieceNum());
+    double duration = 0.0;
+    for (int i = 0; i < sfc_piece_count; ++i)
+      duration += traj.getPiece(i).getDuration();
+    return duration;
+  }
+
   bool PolyTrajOptimizer::checkDynamicFeasibility(const poly_traj::MinJerkOpt &pt_data)
   {
     poly_traj::Trajectory traj = pt_data.getTraj();
     Eigen::VectorXd durations = traj.getDurations();
-    const double RES = grid_map_->getResolution(), RES_2 = RES / 2;
-    double t_step = min(RES / max_vel_, durations.minCoeff() / max(cps_num_prePiece_, 1) / 1.5);
-    double traj_duration = traj.getTotalDuration();
+    const double RES = grid_map_->getResolution();
+    const double t_step = min(RES / max_vel_, durations.minCoeff() / max(cps_num_prePiece_, 1) / 1.5);
+    const double traj_duration = traj.getTotalDuration();
+    const double acc_xy_limit = max_acc_ + acc_tolerance_;
+    const double acc_z_limit = max_acc_z_ + acc_tolerance_;
+    const double jer_limit = max_jer_ + jer_tolerance_;
 
-    // Iterate through the trajectory duration with the specified time step
-    for (double t = 0.0; t < traj_duration; t += t_step)
-    {
-      // Check velocity constraint
-      Eigen::Vector3d vel = traj.getVel(t);
-      if (vel.norm() > max_vel_+ vel_tolerance_)
+    auto checkAtTime = [&](const double t, const bool is_end) -> bool {
+      const Eigen::Vector3d vel = traj.getVel(t);
+      if (vel.norm() > max_vel_ + vel_tolerance_)
       {
         ROS_WARN_STREAM("Dynamic feasibility check failed: velocity limit exceeded at t="
-                        << t << ", |v|=" << vel.norm() << " > " << max_vel_ + 1.0);
-        return false; // Violation found
+                        << t << ", |v|=" << vel.norm() << " > " << max_vel_ + vel_tolerance_
+                        << (is_end ? " (end)" : ""));
+        return false;
       }
 
-      // Check acceleration constraint
-      Eigen::Vector3d acc = traj.getAcc(t);
-      if (acc.norm() > max_acc_ + acc_tolerance_)
+      const Eigen::Vector3d acc = traj.getAcc(t);
+      const double acc_xy = acc.head<2>().norm();
+      if (acc_xy > acc_xy_limit)
       {
-        ROS_WARN_STREAM("Dynamic feasibility check failed: acceleration limit exceeded at t="
-                        << t << ", |a|=" << acc.norm() << " > " << max_acc_ + 1.0);
-        return false; // Violation found
+        ROS_WARN_STREAM("Dynamic feasibility check failed: xy acceleration limit exceeded at t="
+                        << t << ", |a_xy|=" << acc_xy << " > " << acc_xy_limit
+                        << (is_end ? " (end)" : ""));
+        return false;
       }
+      if (std::abs(acc.z()) > acc_z_limit)
+      {
+        ROS_WARN_STREAM("Dynamic feasibility check failed: z acceleration limit exceeded at t="
+                        << t << ", |a_z|=" << std::abs(acc.z()) << " > " << acc_z_limit
+                        << (is_end ? " (end)" : ""));
+        return false;
+      }
+
+      const Eigen::Vector3d jer = traj.getJer(t);
+      if (jer.norm() > jer_limit)
+      {
+        ROS_WARN_STREAM("Dynamic feasibility check failed: jerk limit exceeded at t="
+                        << t << ", |j|=" << jer.norm() << " > " << jer_limit
+                        << (is_end ? " (end)" : ""));
+        return false;
+      }
+      return true;
+    };
+
+    for (double t = 0.0; t < traj_duration; t += t_step)
+    {
+      if (!checkAtTime(t, false))
+        return false;
     }
 
-    // Check the very last point
-    Eigen::Vector3d vel_end = traj.getVel(traj_duration);
-    if (vel_end.norm() > max_vel_ + vel_tolerance_)
-    {
-      ROS_WARN_STREAM("Dynamic feasibility check failed: velocity limit exceeded at the end of trajectory.");
-      return false;
-    }
-    Eigen::Vector3d acc_end = traj.getAcc(traj_duration);
-    if (acc_end.norm() > max_acc_ + acc_tolerance_)
-    {
-      ROS_WARN_STREAM("Dynamic feasibility check failed: acceleration limit exceeded at the end of trajectory.");
-      return false;
-    }
-
-    return true; // Trajectory is feasible
+    return checkAtTime(traj_duration, true);
   }
   bool PolyTrajOptimizer::computePointsToCheck(
       poly_traj::Trajectory &traj,
       int id_cps_end, PtsChk_t &pts_check)
   {
     pts_check.clear();
-    pts_check.resize(id_cps_end);
+    if (id_cps_end <= 0)
+    {
+      ROS_ERROR("Failed to get points list to check: invalid id_cps_end=%d", id_cps_end);
+      return false;
+    }
+
     const double RES = grid_map_->getResolution(), RES_2 = RES / 2;
     Eigen::VectorXd durations = traj.getDurations();
+    if (durations.size() <= 0)
+    {
+      ROS_ERROR("Failed to get points list to check: empty trajectory");
+      return false;
+    }
+
+    const int max_cps_groups = cps_num_prePiece_ * static_cast<int>(durations.size());
+    id_cps_end = std::min(id_cps_end, std::max(1, max_cps_groups));
+
+    pts_check.resize(id_cps_end);
+    const auto checkAllGroupsPopulated = [&pts_check]() -> bool
+    {
+      for (size_t i = 0; i < pts_check.size(); ++i)
+      {
+        if (pts_check[i].empty())
+        {
+          ROS_ERROR("Failed to get points list to check: sample group %zu/%zu is empty",
+                    i, pts_check.size());
+          pts_check.clear();
+          return false;
+        }
+      }
+      return !pts_check.empty();
+    };
     Eigen::VectorXd t_seg_start(durations.size() + 1);
     t_seg_start(0) = 0;
     for (int i = 0; i < durations.size(); ++i)
       t_seg_start(i + 1) = t_seg_start(i) + durations(i);
     const double DURATION = durations.sum();
-    double t = 0.0, t_step = min(RES / max_vel_, durations.minCoeff() / max(cps_num_prePiece_, 1) / 1.5);
+    double t_step = min(RES / max_vel_, durations.minCoeff() / max(cps_num_prePiece_, 1) / 1.5);
+    if (t_step < 1e-6)
+      t_step = RES / max_vel_;
+    double t = 0.0;
     Eigen::Vector3d pt_last = traj.getPos(0.0);
-    // pts_check[0].push_back(pt_last);
     int id_cps_curr = 0, id_piece_curr = 0;
 
     while (true)
     {
-      if (t > DURATION)
+      if (t > DURATION || id_piece_curr >= durations.size())
       {
-        if (touch_goal_ && pts_check.size() > 0)
-        {
-          while (pts_check.back().size() == 0)
-          {
-            pts_check.pop_back();
-          }
-
-          if (pts_check.size() <= 0)
-          {
-            ROS_ERROR("Failed to get points list to check (0x02). pts_check.size()=%d", (int)pts_check.size());
-            return false;
-          }
-          else
-          {
-            return true;
-          }
-        }
-        else
-        {
-          ROS_ERROR("Failed to get points list to check (0x01). touch_goal_=%d, pts_check.size()=%d", touch_goal_, (int)pts_check.size());
-          pts_check.clear();
-          return false;
-        }
+        // Reaching the trajectory end is a normal completion even when catch_goal_ is
+        // false. This occurs when the requested SFC collision-check range covers all
+        // trajectory pieces and the sampling step advances slightly past DURATION.
+        return checkAllGroupsPopulated();
       }
 
       const double next_t_stp = t_seg_start(id_piece_curr) + durations(id_piece_curr) / cps_num_prePiece_ * ((id_cps_curr + 1) - cps_num_prePiece_ * id_piece_curr);
@@ -235,6 +473,8 @@ namespace diff_planner
         if (id_cps_curr + 1 >= cps_num_prePiece_ * (id_piece_curr + 1))
         {
           ++id_piece_curr;
+          if (id_piece_curr >= durations.size())
+            break;
         }
         if (++id_cps_curr >= id_cps_end)
         {
@@ -252,7 +492,7 @@ namespace diff_planner
       t += t_step;
     }
 
-    return true;
+    return checkAllGroupsPopulated();
   }
 
   /* check collision and set {p,v} pairs to constrain points */
@@ -278,7 +518,11 @@ namespace diff_planner
     int same_occ_state_times = ENOUGH_INTERVAL + 1;
     bool occ, last_occ = false;
     bool flag_got_start = false, flag_got_end = false, flag_got_end_maybe = false;
-    int i_end = ConstraintPoints::two_thirds_id(init_points, touch_goal_); // only check closed 2/3 points.
+    const int sfc_piece_count = getSfcPieceCount(traj.getPieceNum());
+    const int i_end = sfc_piece_count > 0
+                          ? std::min(sfc_piece_count * cps_num_prePiece_,
+                                     static_cast<int>(init_points.cols()) - 1)
+                          : ConstraintPoints::two_thirds_id(init_points, catch_goal_);
 
     PtsChk_t pts_check;
     if (!computePointsToCheck(traj, i_end, pts_check))
@@ -334,6 +578,8 @@ namespace diff_planner
         }
       }
     }
+
+    visualizeSegmentIds(init_points, segment_ids);
 
     /* Collision free and return in advance */
     if (segment_ids.size() == 0)
@@ -608,7 +854,7 @@ namespace diff_planner
     int in_id, out_id;
     vector<std::pair<int, int>> segment_ids;
     bool flag_new_obs_valid = false;
-    int i_end = ConstraintPoints::two_thirds_id(cps_.points, touch_goal_); // only check closed 2/3 points.
+    int i_end = ConstraintPoints::two_thirds_id(cps_.points, catch_goal_); // only check closed 2/3 points.
     for (int i = 1; i <= i_end; ++i)
     {
 
@@ -1208,7 +1454,7 @@ namespace diff_planner
 
     Eigen::VectorXd gradT(opt->piece_num_);
     double smoo_cost = 0, time_cost = 0;
-    Eigen::VectorXd obs_swarm_feas_qvar_costs(4);
+    Eigen::VectorXd obs_swarm_feas_qvar_costs(6);
 
     opt->VirtualT2RealT(t, T); // Unbounded virtual time to real time
 
@@ -1396,6 +1642,26 @@ namespace diff_planner
           costs(2) += omg * step * costj;
         }
 
+        // SFC corridor (H-polytope position constraint)
+        if (sfcCorridorGradCostP(i, pos, gradp, costp))
+        {
+          gradViolaPc = beta0 * gradp.transpose();
+          gradViolaPt = alpha * gradp.transpose() * vel;
+          jerkOpt_.get_gdC().block<6, 3>(i * 6, 0) += omg * step * gradViolaPc;
+          gdT(i) += omg * (costp / K + step * gradViolaPt);
+          costs(4) += omg * step * costp;
+        }
+
+        // SFC waypoint attractor (junction overlap interior point)
+        if (sfcWaypointAttractorGradCostP(i, j, K, N, pos, gradp, costp))
+        {
+          gradViolaPc = beta0 * gradp.transpose();
+          gradViolaPt = alpha * gradp.transpose() * vel;
+          jerkOpt_.get_gdC().block<6, 3>(i * 6, 0) += omg * step * gradViolaPc;
+          gdT(i) += omg * (costp / K + step * gradViolaPt);
+          costs(5) += omg * step * costp;
+        }
+
         // printf("L\n");
 
         s1 += step;
@@ -1408,45 +1674,118 @@ namespace diff_planner
       t += jerkOpt_.get_T1()(i);
     }
 
-    // quratic variance
-    Eigen::MatrixXd gdp;
-    double var;
-    // lengthVarianceWithGradCost2p(cps_.points, K, gdp, var);
-    distanceSqrVarianceWithGradCost2p(cps_.points, gdp, var);
+    // // quratic variance
+    // Eigen::MatrixXd gdp;
+    // double var;
+    // // lengthVarianceWithGradCost2p(cps_.points, K, gdp, var);
+    // distanceSqrVarianceWithGradCost2p(cps_.points, gdp, var);
 
-    i_dp = 0;
-    for (int i = 0; i < N; ++i)
-    {
-      step = jerkOpt_.get_T1()(i) / K;
-      s1 = 0.0;
+    // i_dp = 0;
+    // for (int i = 0; i < N; ++i)
+    // {
+    //   step = jerkOpt_.get_T1()(i) / K;
+    //   s1 = 0.0;
 
-      for (int j = 0; j <= K; ++j)
-      {
-        s2 = s1 * s1;
-        s3 = s2 * s1;
-        s4 = s2 * s2;
-        s5 = s4 * s1;
-        beta0 << 1.0, s1, s2, s3, s4, s5;
-        beta1 << 0.0, 1.0, 2.0 * s1, 3.0 * s2, 4.0 * s3, 5.0 * s4;
-        alpha = 1.0 / K * j;
-        vel = jerkOpt_.get_b().block<6, 3>(i * 6, 0).transpose() * beta1;
+    //   for (int j = 0; j <= K; ++j)
+    //   {
+    //     s2 = s1 * s1;
+    //     s3 = s2 * s1;
+    //     s4 = s2 * s2;
+    //     s5 = s4 * s1;
+    //     beta0 << 1.0, s1, s2, s3, s4, s5;
+    //     beta1 << 0.0, 1.0, 2.0 * s1, 3.0 * s2, 4.0 * s3, 5.0 * s4;
+    //     alpha = 1.0 / K * j;
+    //     vel = jerkOpt_.get_b().block<6, 3>(i * 6, 0).transpose() * beta1;
 
-        omg = (j == 0 || j == K) ? 0.5 : 1.0;
+    //     omg = (j == 0 || j == K) ? 0.5 : 1.0;
 
-        gradViolaPc = beta0 * gdp.col(i_dp).transpose();
-        gradViolaPt = alpha * gdp.col(i_dp).transpose() * vel;
-        jerkOpt_.get_gdC().block<6, 3>(i * 6, 0) += omg * gradViolaPc;
-        gdT(i) += omg * (gradViolaPt);
+    //     gradViolaPc = beta0 * gdp.col(i_dp).transpose();
+    //     gradViolaPt = alpha * gdp.col(i_dp).transpose() * vel;
+    //     jerkOpt_.get_gdC().block<6, 3>(i * 6, 0) += omg * gradViolaPc;
+    //     gdT(i) += omg * (gradViolaPt);
 
-        s1 += step;
-        if (j != K || (j == K && i == N - 1))
-        {
-          ++i_dp;
-        }
-      }
+    //     s1 += step;
+    //     if (j != K || (j == K && i == N - 1))
+    //     {
+    //       ++i_dp;
+    //     }
+    //   }
+    // }
+
+    // costs(3) += var;
+  }
+
+  bool PolyTrajOptimizer::sfcCorridorGradCostP(const int piece_i,
+                                               const Eigen::Vector3d &p,
+                                               Eigen::Vector3d &gradp,
+                                               double &costp)
+  {
+    if (!use_corridor_unknown_avoid_) {
+      return false;
     }
 
-    costs(3) += var;
+    gradp.setZero();
+    costp = 0.0;
+    if (wei_sfc_corridor_ <= 0.0 || piece_i >= sfc_init_data_.hPolyIdx.size())
+      return false;
+
+    const int poly_idx = sfc_init_data_.hPolyIdx(piece_i);
+    if (poly_idx < 0 || poly_idx >= static_cast<int>(sfc_init_data_.hPolytopes.size()))
+      return false;
+
+    bool ret = false;
+    const auto &hPoly = sfc_init_data_.hPolytopes[poly_idx];
+    for (int k = 0; k < hPoly.rows(); ++k)
+    {
+      const Eigen::Vector3d outerNormal = hPoly.block<1, 3>(k, 0).transpose();
+      const double violaPos = outerNormal.dot(p) + hPoly(k, 3);
+      if (violaPos > 0.0)
+      {
+        const double violaPos2 = violaPos * violaPos;
+        gradp += wei_sfc_corridor_ * 3.0 * violaPos2 * outerNormal;
+        costp += wei_sfc_corridor_ * violaPos2 * violaPos;
+        ret = true;
+      }
+    }
+    return ret;
+  }
+
+  bool PolyTrajOptimizer::sfcWaypointAttractorGradCostP(const int piece_i,
+                                                      const int j,
+                                                      const int K,
+                                                      const int N,
+                                                      const Eigen::Vector3d &p,
+                                                      Eigen::Vector3d &gradp,
+                                                      double &costp)
+  {
+    if (!use_corridor_unknown_avoid_) {
+      return false;
+    }
+
+    gradp.setZero();
+    costp = 0.0;
+    if (wei_sfc_wp_attractor_ <= 0.0 || !sfc_wp_attractor_ready_)
+      return false;
+
+    const bool is_waypoint = (j == 0) && (piece_i != 0);
+    const bool is_end = (j == K) && (piece_i != N - 1);
+    if (!is_waypoint && !is_end)
+      return false;
+
+    const int idx = is_end ? piece_i : piece_i - 1;
+    if (idx < 0 || idx >= waypoint_attractor_.cols())
+      return false;
+
+    const Eigen::Vector3d p_a = p - waypoint_attractor_.col(idx);
+    const double violaAtt =
+        p_a.squaredNorm() - waypoint_attractor_dead_d_(idx) * waypoint_attractor_dead_d_(idx);
+    if (violaAtt <= 0.0)
+      return false;
+
+    const double violaAtt2 = violaAtt * violaAtt;
+    gradp = wei_sfc_wp_attractor_ * 6.0 * violaAtt2 * p_a;
+    costp = wei_sfc_wp_attractor_ * violaAtt2 * violaAtt;
+    return true;
   }
 
   bool PolyTrajOptimizer::obstacleGradCostP(const int i_dp,
@@ -1454,7 +1793,7 @@ namespace diff_planner
                                             Eigen::Vector3d &gradp,
                                             double &costp)
   {
-    if (i_dp == 0 || i_dp > ConstraintPoints::two_thirds_id(cps_.points, touch_goal_)) // only apply to first 2/3
+    if (i_dp == 0 || i_dp > ConstraintPoints::two_thirds_id(cps_.points, catch_goal_)) // only apply to first 2/3
       return false;
 
     bool ret = false;
@@ -1501,7 +1840,7 @@ namespace diff_planner
                                          double &grad_prev_t,
                                          double &costp)
   {
-    if (i_dp <= 0 || i_dp > ConstraintPoints::two_thirds_id(cps_.points, touch_goal_)) // only apply to first 2/3
+    if (i_dp <= 0 || i_dp > ConstraintPoints::two_thirds_id(cps_.points, catch_goal_)) // only apply to first 2/3
       return false;
 
     bool ret = false;
@@ -1583,14 +1922,31 @@ namespace diff_planner
                                                Eigen::Vector3d &grada,
                                                double &costa)
   {
-    double apen = a.squaredNorm() - max_acc_ * max_acc_;
-    if (apen > 0)
+    bool ret = false;
+    grada.setZero();
+    costa = 0.0;
+
+    // Per-axis acceleration: x/y share max_acc_, z uses max_acc_z_.
+    for (int k = 0; k < 2; ++k)
     {
-      grada = wei_feas_ * 6 * apen * apen * a;
-      costa = wei_feas_ * apen * apen * apen;
-      return true;
+      const double apen = a(k) * a(k) - max_acc_ * max_acc_;
+      if (apen > 0.0)
+      {
+        grada(k) += wei_feas_ * 6.0 * apen * apen * a(k);
+        costa += wei_feas_ * apen * apen * apen;
+        ret = true;
+      }
     }
-    return false;
+    {
+      const double apen_z = a(2) * a(2) - max_acc_z_ * max_acc_z_;
+      if (apen_z > 0.0)
+      {
+        grada(2) += wei_feas_ * 6.0 * apen_z * apen_z * a(2);
+        costa += wei_feas_ * apen_z * apen_z * apen_z;
+        ret = true;
+      }
+    }
+    return ret;
   }
 
   bool PolyTrajOptimizer::feasibilityGradCostJ(const Eigen::Vector3d &j,
@@ -1668,6 +2024,8 @@ namespace diff_planner
   /* helper functions */
   void PolyTrajOptimizer::setParam(ros::NodeHandle &nh)
   {
+    ensureSegmentIdsVisPub(nh);
+    nh.param("manager/use_corridor_unknown_avoid", use_corridor_unknown_avoid_, false);
     nh.param("optimization/constraint_points_perPiece", cps_num_prePiece_, -1);
     nh.param("optimization/weight_obstacle", wei_obs_, -1.0);
     nh.param("optimization/weight_obstacle_soft", wei_obs_soft_, -1.0);
@@ -1681,8 +2039,15 @@ namespace diff_planner
     nh.param("optimization/max_vel", max_vel_, -1.0);
     nh.param("optimization/vel_tolerance", vel_tolerance_, -1.0);
     nh.param("optimization/max_acc", max_acc_, -1.0);
+    nh.param("optimization/max_acc_z", max_acc_z_, 5.0);
     nh.param("optimization/acc_tolerance", acc_tolerance_, -1.0);
+    nh.param("optimization/jer_tolerance", jer_tolerance_, -1.0);
     nh.param("optimization/max_jer", max_jer_, -1.0);
+    if (jer_tolerance_ < 0.0)
+      jer_tolerance_ = acc_tolerance_;
+    nh.param("optimization/weight_sfc_corridor", wei_sfc_corridor_, 0.0);
+    nh.param("optimization/weight_sfc_wp_attractor", wei_sfc_wp_attractor_, 0.0);
+    nh.param("optimization/sfc_corridor_violation_tol", sfc_corridor_violation_tol_, 0.2);
   }
 
   void PolyTrajOptimizer::setEnvironment(const GridMap::Ptr &map)
@@ -1702,10 +2067,70 @@ namespace diff_planner
 
   void PolyTrajOptimizer::setDroneId(const int drone_id) { drone_id_ = drone_id; }
 
-  void PolyTrajOptimizer::setIfTouchGoal(const bool touch_goal) { touch_goal_ = touch_goal; }
+  void PolyTrajOptimizer::setIfTouchGoal(const bool catch_goal) { catch_goal_ = catch_goal; }
 
   void PolyTrajOptimizer::setConstraintPoints(ConstraintPoints cps) { cps_ = cps; }
 
   void PolyTrajOptimizer::setUseMultitopologyTrajs(bool use_multitopology_trajs) { multitopology_data_.use_multitopology_trajs = use_multitopology_trajs; }
+
+  bool PolyTrajOptimizer::buildSfcWaypointAttractors()
+  {
+    sfc_wp_attractor_ready_ = false;
+    waypoint_attractor_.resize(3, 0);
+    waypoint_attractor_dead_d_.resize(0);
+    h_overlap_polytopes_.clear();
+    sfc_init_data_.hOverlapPolytopes.clear();
+    sfc_init_data_.waypoint_attractor.resize(3, 0);
+    sfc_init_data_.waypoint_attractor_dead_d.resize(0);
+
+    const int poly_num = static_cast<int>(sfc_init_data_.hPolytopes.size());
+    if (poly_num < 2)
+    {
+      sfc_wp_attractor_ready_ = true;
+      return true;
+    }
+
+    const int size_corridor = poly_num - 1;
+    waypoint_attractor_.resize(3, size_corridor);
+    waypoint_attractor_dead_d_.resize(size_corridor);
+    h_overlap_polytopes_.resize(size_corridor);
+    sfc_init_data_.hOverlapPolytopes.resize(size_corridor);
+    sfc_init_data_.waypoint_attractor.resize(3, size_corridor);
+    sfc_init_data_.waypoint_attractor_dead_d.resize(size_corridor);
+
+    for (int i = 0; i < size_corridor; ++i)
+    {
+      Eigen::MatrixX4d cur_ih(sfc_init_data_.hPolytopes[i].rows() + sfc_init_data_.hPolytopes[i + 1].rows(), 4);
+      cur_ih.topRows(sfc_init_data_.hPolytopes[i].rows()) = sfc_init_data_.hPolytopes[i];
+      cur_ih.bottomRows(sfc_init_data_.hPolytopes[i + 1].rows()) = sfc_init_data_.hPolytopes[i + 1];
+      h_overlap_polytopes_[i] = cur_ih;
+      sfc_init_data_.hOverlapPolytopes[i] = cur_ih;
+
+      Eigen::Vector3d interior;
+      const double depth = corridor_gen::findInteriorDist(cur_ih, interior);
+      const double dead_d = depth / 2.0;
+      if (dead_d <= corridor_gen::kEpsilon || std::isinf(dead_d) || std::isnan(dead_d))
+      {
+        ROS_WARN("[PolyTrajOptimizer] buildSfcWaypointAttractors failed at junction %d, depth=%.4f", i, depth);
+        return false;
+      }
+
+      waypoint_attractor_.col(i) = interior;
+      waypoint_attractor_dead_d_(i) = dead_d;
+      sfc_init_data_.waypoint_attractor.col(i) = interior;
+      sfc_init_data_.waypoint_attractor_dead_d(i) = dead_d;
+    }
+
+    sfc_wp_attractor_ready_ = true;
+    ROS_INFO("[PolyTrajOptimizer] Built %d SFC waypoint attractors", size_corridor);
+    return true;
+  }
+
+  void PolyTrajOptimizer::setInitSfcCorridor(const SfcCorridorInitData &data)
+  {
+    sfc_init_data_ = data;
+    if (!buildSfcWaypointAttractors())
+      ROS_WARN("[PolyTrajOptimizer] SFC corridor set but waypoint attractor build failed");
+  }
 
 } // namespace diff_planner

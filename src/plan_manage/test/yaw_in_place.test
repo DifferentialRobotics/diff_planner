@@ -1,0 +1,9 @@
+<launch>
+  <node pkg="diff_planner" type="traj_server" name="yaw_test_server" required="true">
+    <remap from="~planning/yaw_in_place_cmd" to="/yaw_test/command"/>
+    <remap from="~planning/trajectory" to="/yaw_test/trajectory"/>
+    <remap from="~heartbeat" to="/yaw_test/heartbeat"/>
+    <remap from="~position_cmd" to="/yaw_test/output"/>
+  </node>
+  <test test-name="yaw_server_integration" pkg="diff_planner" type="yaw_server_test.py" time-limit="35"/>
+</launch>

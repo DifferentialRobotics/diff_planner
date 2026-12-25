@@ -1,4 +1,6 @@
 <launch>
+    <arg name="inflation_size" default="0.3"/>
+    <arg name="map_resolution" default="0.15"/>
     <arg name="odom_topic" value="/ekf/ekf_odom"/>
     <arg name="drone_id"  value="$(env DRONE_ID)"/>
     <include file="$(find diff_planner)/launch/include/advanced_param_exp_swarm.xml">
@@ -30,8 +32,8 @@
         <arg name="enable_virtual_wall" value="true"/>
         <arg name="virtual_ceil" value="2.0"/>
         <arg name="virtual_ground" value="0.2"/>
-        <arg name="map_resolution" value="0.15"/>
-        <arg name="inflation_size" value="0.3"/>
+        <arg name="map_resolution" value="$(arg map_resolution)"/>
+        <arg name="inflation_size" value="$(arg inflation_size)"/>
 
         <arg name="init_x"     value="$(env INIT_X)"/>
 		<arg name="init_y"     value="$(env INIT_Y)"/>

@@ -1,0 +1,3 @@
+<launch>
+  <test test-name="yaw_fsm_test" pkg="diff_planner" type="yaw_fsm_test" time-limit="30"/>
+</launch>

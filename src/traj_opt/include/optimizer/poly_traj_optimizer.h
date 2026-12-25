@@ -12,6 +12,26 @@
 namespace diff_planner
 {
 
+  struct SfcCorridorInitData
+  {
+    std::vector<Eigen::Matrix<double, Eigen::Dynamic, 4>> hPolytopes;
+    std::vector<Eigen::Matrix<double, Eigen::Dynamic, 4>> hOverlapPolytopes;
+    Eigen::Matrix3Xd waypoint_attractor;
+    Eigen::VectorXd waypoint_attractor_dead_d;
+    Eigen::VectorXi hPolyIdx;
+    int sfc_piece_num{0};
+
+    void clear()
+    {
+      hPolytopes.clear();
+      hOverlapPolytopes.clear();
+      waypoint_attractor.resize(3, 0);
+      waypoint_attractor_dead_d.resize(0);
+      hPolyIdx.resize(0);
+      sfc_piece_num = 0;
+    }
+  };
+
   class ConstraintPoints
   {
   public:
@@ -53,9 +73,13 @@ namespace diff_planner
       }
     }
 
-    static inline int two_thirds_id(Eigen::MatrixXd &points, const bool touch_goal)
+    static inline int two_thirds_id(Eigen::MatrixXd &points, const bool catch_goal)
     {
-      return touch_goal ? points.cols() - 1 : points.cols() - 1 - (points.cols() - 2) / 3;
+      if (points.cols() <= 0)
+        return 1;
+      const int id = catch_goal ? points.cols() - 1
+                                : points.cols() - 1 - (points.cols() - 2) / 3;
+      return std::max(1, id);
     }
 
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW;
@@ -77,8 +101,14 @@ namespace diff_planner
     int variable_num_;       // optimization variables
     int piece_num_;          // poly traj piece numbers
     int iter_num_;           // iteration of the solver
+    bool use_corridor_unknown_avoid_; // whether to consider unknown space as obstacles in corridor construction and optimization
+    SfcCorridorInitData sfc_init_data_;
+    Eigen::Matrix3Xd waypoint_attractor_;
+    Eigen::VectorXd waypoint_attractor_dead_d_;
+    std::vector<Eigen::Matrix<double, Eigen::Dynamic, 4>> h_overlap_polytopes_;
+    bool sfc_wp_attractor_ready_{false};
     std::vector<double> min_ellip_dist2_; // min trajectory distance in swarm
-    bool touch_goal_;
+    bool catch_goal_;
     struct MultitopologyData_t
     {
       bool use_multitopology_trajs{false}; 
@@ -99,7 +129,8 @@ namespace diff_planner
     double wei_sqrvar_;                                           // squared variance weight
     double wei_time_;                                             // time weight
     double obs_clearance_, obs_clearance_soft_, swarm_clearance_; // safe distance
-    double max_vel_, max_acc_, max_jer_, vel_tolerance_, acc_tolerance_;                          // dynamic limits
+    double max_vel_, max_acc_, max_acc_z_, max_jer_, vel_tolerance_, acc_tolerance_, jer_tolerance_; // dynamic limits
+    double wei_sfc_corridor_, wei_sfc_wp_attractor_, sfc_corridor_violation_tol_;                  // SFC corridor / wp attractor
 
     double t_now_;
 
@@ -120,15 +151,26 @@ namespace diff_planner
     void setControlPoints(const Eigen::MatrixXd &points);
     void setSwarmTrajs(SwarmTrajData *swarm_trajs_ptr);
     void setDroneId(const int drone_id);
-    void setIfTouchGoal(const bool touch_goal);
+    void setIfTouchGoal(const bool catch_goal);
     void setConstraintPoints(ConstraintPoints cps);
     void setUseMultitopologyTrajs(bool use_multitopology_trajs);
+    void setInitSfcCorridor(const SfcCorridorInitData &data);
 
     /* helper functions */
+    inline const SfcCorridorInitData &getInitSfcCorridor(void) const { return sfc_init_data_; }
+    inline const Eigen::Matrix3Xd &getWaypointAttractor(void) const { return waypoint_attractor_; }
+    inline const Eigen::VectorXd &getWaypointAttractorDeadD(void) const { return waypoint_attractor_dead_d_; }
+    inline const std::vector<Eigen::Matrix<double, Eigen::Dynamic, 4>> &getHOverlapPolytopes(void) const
+    {
+      return h_overlap_polytopes_;
+    }
+    inline bool isSfcWaypointAttractorReady(void) const { return sfc_wp_attractor_ready_; }
     inline const ConstraintPoints &getControlPoints(void) { return cps_; }
     inline const poly_traj::MinJerkOpt &getMinJerkOpt(void) { return jerkOpt_; }
     inline int get_cps_num_prePiece_(void) { return cps_num_prePiece_; }
     inline double get_swarm_clearance_(void) { return swarm_clearance_; }
+    int getSfcPieceCount(const int trajectory_piece_num) const;
+    double getSfcTrajectoryDuration(const poly_traj::Trajectory &traj) const;
 
     /* main planning API */
     bool optimizeTrajectory(const Eigen::MatrixXd &iniState, const Eigen::MatrixXd &finState,
@@ -138,6 +180,7 @@ namespace diff_planner
     bool computePointsToCheck(poly_traj::Trajectory &traj, int id_end, PtsChk_t &pts_check);
 
     bool checkDynamicFeasibility(const poly_traj::MinJerkOpt &pt_data);
+    bool checkSfcCorridorFeasibility(const poly_traj::MinJerkOpt &pt_data, double &max_violation);
     std::vector<std::pair<int, int>> finelyCheckConstraintPointsOnly(Eigen::MatrixXd &init_points);
 
     /* check collision and set {p,v} pairs to constraint points */
@@ -159,6 +202,8 @@ namespace diff_planner
     static int earlyExitCallback(void *func_data, const double *x, const double *g,
                                  const double fx, const double xnorm, const double gnorm,
                                  const double step, int n, int k, int ls);
+
+    bool buildSfcWaypointAttractors();
 
     /* mappings between real world time and unconstrained virtual time */
     template <typename EIGENVEC>
@@ -204,6 +249,19 @@ namespace diff_planner
     bool feasibilityGradCostJ(const Eigen::Vector3d &j,
                               Eigen::Vector3d &gradj,
                               double &costj);
+
+    bool sfcCorridorGradCostP(const int piece_i,
+                              const Eigen::Vector3d &p,
+                              Eigen::Vector3d &gradp,
+                              double &costp);
+
+    bool sfcWaypointAttractorGradCostP(const int piece_i,
+                                       const int j,
+                                       const int K,
+                                       const int N,
+                                       const Eigen::Vector3d &p,
+                                       Eigen::Vector3d &gradp,
+                                       double &costp);
 
     void distanceSqrVarianceWithGradCost2p(const Eigen::MatrixXd &ps,
                                            Eigen::MatrixXd &gdp,

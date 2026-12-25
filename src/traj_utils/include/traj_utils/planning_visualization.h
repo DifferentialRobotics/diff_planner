@@ -20,11 +20,16 @@ namespace diff_planner
 
     ros::Publisher goal_point_pub;
     ros::Publisher global_list_pub;
+    ros::Publisher guide_path_pub;
+    ros::Publisher start_inner_target_pts_pub;
     ros::Publisher init_list_pub;
     ros::Publisher optimal_list_pub;
     ros::Publisher failed_list_pub;
     ros::Publisher a_star_list_pub;
+    ros::Publisher a_star_split_path_pub;
     ros::Publisher guide_vector_pub;
+
+    ros::Publisher sfc_corridor_pub;
 
     ros::Publisher intermediate_pt0_pub;
     ros::Publisher intermediate_pt1_pub;
@@ -50,12 +55,24 @@ namespace diff_planner
                                    const vector<Eigen::Vector3d> &list, double scale, Eigen::Vector4d color, int id);
     void displayGoalPoint(Eigen::Vector3d goal_point, Eigen::Vector4d color, const double scale, int id);
     void displayGlobalPathList(vector<Eigen::Vector3d> global_pts, const double scale, int id);
+    void displayGuidePathList(const vector<Eigen::Vector3d> &guide_pts, const double scale, int id = 0);
+    void displayStartInnerTargetPts(const vector<Eigen::Vector3d> &inner_pts, const double scale, int id = 0);
     void displayInitPathList(vector<Eigen::Vector3d> init_pts, const double scale, int id);
     void displayMultiInitPathList(vector<vector<Eigen::Vector3d>> init_trajs, const double scale);
     void displayMultiOptimalPathList(vector<vector<Eigen::Vector3d>> optimal_trajs, const double scale);
     void displayOptimalList(Eigen::MatrixXd optimal_pts, int id);
     void displayFailedList(Eigen::MatrixXd failed_pts, int id);
+    void displayOptPolyJunctionList(const vector<Eigen::Vector3d> &junc_pts, bool success, int id);
+    void displayOptResult(const Eigen::MatrixXd &cstr_pts, const vector<Eigen::Vector3d> &junc_pts,
+                          bool success, int id);
     void displayAStarList(std::vector<std::vector<Eigen::Vector3d>> a_star_paths, int id);
+    void displayAStarSplitPaths(const vector<Eigen::Vector3d> &corridor_pts,
+                                const vector<Eigen::Vector3d> &no_corridor_pts,
+                                const double scale, int id = 0);
+    void displaySfcCorridor(const std::vector<Eigen::Matrix<double, Eigen::Dynamic, 4>> &hPolys,
+                            const std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>> &seed_lines,
+                            const Eigen::MatrixXd &waypoint_attractors,
+                            int id = 0);
     void displayArrowList(ros::Publisher &pub, const vector<Eigen::Vector3d> &list, double scale, Eigen::Vector4d color, int id);
     
     void displayIntermediatePt(std::string type, Eigen::MatrixXd &pts, int id, Eigen::Vector4d color);

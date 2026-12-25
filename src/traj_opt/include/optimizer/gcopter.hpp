@@ -292,7 +292,7 @@ public:
         if (idx == N)
         {
             idx--;
-            t += pieces[idx].getDuration();
+            t = pieces[idx].getDuration();
         }
         return idx;
     }

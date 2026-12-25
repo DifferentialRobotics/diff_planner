@@ -18,12 +18,13 @@ find_package(catkin REQUIRED COMPONENTS
   cv_bridge
   traj_utils
   path_searching
+  corridor_gen
 )
 
 catkin_package(
  INCLUDE_DIRS include
  LIBRARIES traj_opt
- CATKIN_DEPENDS plan_env 
+ CATKIN_DEPENDS plan_env corridor_gen
 #  DEPENDS system_lib
 )
 
@@ -39,5 +40,27 @@ add_library( traj_opt
     src/poly_traj_optimizer.cpp 
     )
 target_link_libraries( traj_opt
-    ${catkin_LIBRARIES} 
-    )  
+    ${catkin_LIBRARIES}
+    corridor_gen
+    )
+
+if(CATKIN_ENABLE_TESTING)
+  catkin_add_gtest(lbfgs_iteration_test test/lbfgs_iteration_test.cpp)
+endif()
+
+#############
+## Install ##
+#############
+
+install(TARGETS traj_opt
+  ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+  LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+  RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
+
+install(DIRECTORY include/
+  DESTINATION ${CATKIN_GLOBAL_INCLUDE_DESTINATION}
+  FILES_MATCHING
+    PATTERN "*.h"
+    PATTERN "*.hpp"
+)

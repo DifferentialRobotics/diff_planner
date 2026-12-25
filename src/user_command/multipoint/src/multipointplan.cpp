@@ -224,10 +224,8 @@ Eigen::Vector3d getCurrentTargetPoint(int idx)
 }
 
 // 将航点 yaw 编码进 /goal 的 orientation 四元数 (roll=pitch=0)。
-// 闭源 planner 的 FSM 从该四元数提取末端 yaw 约束 (extractGoalYaw), 传给
-// yaw_planner 作硬约束; yaw = -100 (自动) 时保持全 0 四元数, 闭源判定为
-// norm^2 < 1e-8 → terminal yaw=auto, 与改动前行为一致。
-// 开源 traj_server 不读 orientation, 仍走 /planning/yaw, 不受影响。
+// 规划器从该四元数提取末端 yaw 约束；yaw = -100 时保持全 0 四元数，
+// 由规划器自动选择航向。
 static void applyGoalYaw(geometry_msgs::PoseStamped &goal_msg, double yaw)
 {
     goal_msg.pose.orientation.x = 0.0;
@@ -244,6 +242,60 @@ static void applyGoalYaw(geometry_msgs::PoseStamped &goal_msg, double yaw)
     }
 }
 
+static void preAlignYaw(const pytStr &waypoint)
+{
+    if (!enable_yaw_align)
+        return;
+
+    const double target_dir = atan2(waypoint.y - odom_pos_.y(), waypoint.x - odom_pos_.x());
+    const double yaw_diff = std::abs(std::remainder(target_dir - odom_yaw_, 2.0 * M_PI));
+    if (yaw_diff <= yaw_align_thresh)
+        return;
+
+    // The current open-source planner handles yaw through the goal orientation
+    // and does not subscribe to this legacy pre-alignment command.
+    if (yaw_pub.getNumSubscribers() == 0)
+    {
+        ROS_WARN("[multipoint] No subscriber on /planning/yaw; sending waypoint without yaw pre-alignment.");
+        return;
+    }
+
+    ROS_INFO("[multipoint] Yaw pre-alignment triggered: current=%.2f, target_dir=%.2f, diff=%.1f deg",
+             odom_yaw_, target_dir, yaw_diff * 180.0 / M_PI);
+    timer.stop();
+    // A recorder can subscribe to the command topic without executing a turn.
+    const ros::WallTime deadline = ros::WallTime::now() + ros::WallDuration(5.0);
+    ros::WallRate rate(20);
+    while (ros::ok())
+    {
+        if (yaw_pub.getNumSubscribers() == 0)
+        {
+            ROS_WARN("[multipoint] /planning/yaw subscriber disconnected during pre-alignment; sending waypoint.");
+            break;
+        }
+        if (ros::WallTime::now() >= deadline)
+        {
+            ROS_WARN("[multipoint] Yaw pre-alignment timed out after 5 s; sending waypoint.");
+            break;
+        }
+
+        cmd_yaw.position.x = odom_pos_.x();
+        cmd_yaw.position.y = odom_pos_.y();
+        cmd_yaw.position.z = odom_pos_.z();
+        cmd_yaw.yaw = target_dir;
+        yaw_pub.publish(cmd_yaw);
+
+        if (std::abs(std::remainder(target_dir - odom_yaw_, 2.0 * M_PI)) < 0.05)
+        {
+            ROS_INFO("[multipoint] Yaw pre-alignment complete");
+            break;
+        }
+
+        rate.sleep();
+        ros::spinOnce();
+    }
+    timer.start();
+}
 
 void Point_send(const ros::TimerEvent& event)
 {
@@ -257,40 +309,7 @@ void Point_send(const ros::TimerEvent& event)
     }
 
     if(counts == 0){
-        // yaw pre-alignment: rotate to face target direction before flying
-        if (enable_yaw_align)
-        {
-            double target_dir = atan2(pytVector[counts].y - odom_pos_(1), pytVector[counts].x - odom_pos_(0));
-            double yaw_diff = fabs(target_dir - odom_yaw_);
-            if (yaw_diff > M_PI) yaw_diff = 2 * M_PI - yaw_diff;
-
-            if (yaw_diff > yaw_align_thresh)
-            {
-                ROS_INFO("[multipoint] Yaw pre-alignment triggered: current=%.2f, target_dir=%.2f, diff=%.1f deg",
-                         odom_yaw_, target_dir, yaw_diff * 180.0 / M_PI);
-
-                timer.stop();
-                ros::Rate rate(20);
-                while (ros::ok())
-                {
-                    // send yaw+position to traj_server, which handles smooth rotation
-                    cmd_yaw.position.x = odom_pos_(0);
-                    cmd_yaw.position.y = odom_pos_(1);
-                    cmd_yaw.position.z = odom_pos_(2);
-                    cmd_yaw.yaw = target_dir;
-                    yaw_pub.publish(cmd_yaw);
-
-                    double cur = fabs(target_dir - odom_yaw_);
-                    if (cur > M_PI) cur = 2 * M_PI - cur;
-                    if (cur < 0.05) break;
-
-                    rate.sleep();
-                    ros::spinOnce();
-                }
-                timer.start();
-                ROS_INFO("[multipoint] Yaw pre-alignment complete");
-            }
-        }
+        preAlignYaw(pytVector.front());
 
         // 使用修改后的目标点
         Eigen::Vector3d first_target = getCurrentTargetPoint(0);
@@ -298,7 +317,7 @@ void Point_send(const ros::TimerEvent& event)
         goal.pose.position.x = first_target.x();
         goal.pose.position.y = first_target.y();
         goal.pose.position.z = first_target.z();
-        applyGoalYaw(goal, pytVector[0].yaw);   // 编码航点 yaw 供闭源 FSM 作末端 yaw 约束
+        applyGoalYaw(goal, pytVector[0].yaw);
         point_pub.publish(goal);
         last_goal_pub_time_ = ros::Time::now();  // 记录本次 /goal 发布时间, 供 /goal_modified 时效过滤
         // Clear pre-alignment yaw when waypoint has no explicit yaw (yaw=-100),
@@ -333,40 +352,7 @@ void Point_send(const ros::TimerEvent& event)
             timer.start();
         }
 
-        // yaw pre-alignment: rotate to face next target direction before sending goal
-        if (enable_yaw_align)
-        {
-            double target_dir = atan2(pytVector[counts].y - odom_pos_(1), pytVector[counts].x - odom_pos_(0));
-            double yaw_diff = fabs(target_dir - odom_yaw_);
-            if (yaw_diff > M_PI) yaw_diff = 2 * M_PI - yaw_diff;
-
-            if (yaw_diff > yaw_align_thresh)
-            {
-                ROS_INFO("[multipoint] Yaw pre-alignment triggered: current=%.2f, target_dir=%.2f, diff=%.1f deg",
-                         odom_yaw_, target_dir, yaw_diff * 180.0 / M_PI);
-
-                timer.stop();
-                ros::Rate rate(20);
-                while (ros::ok())
-                {
-                    // send yaw+position to traj_server, which handles smooth rotation
-                    cmd_yaw.position.x = odom_pos_(0);
-                    cmd_yaw.position.y = odom_pos_(1);
-                    cmd_yaw.position.z = odom_pos_(2);
-                    cmd_yaw.yaw = target_dir;
-                    yaw_pub.publish(cmd_yaw);
-
-                    double cur = fabs(target_dir - odom_yaw_);
-                    if (cur > M_PI) cur = 2 * M_PI - cur;
-                    if (cur < 0.05) break;
-
-                    rate.sleep();
-                    ros::spinOnce();
-                }
-                timer.start();
-                ROS_INFO("[multipoint] Yaw pre-alignment complete");
-            }
-        }
+        preAlignYaw(pytVector[counts]);
 
         // 使用修改后的目标点
         Eigen::Vector3d next_target = getCurrentTargetPoint(counts);
@@ -375,7 +361,7 @@ void Point_send(const ros::TimerEvent& event)
         goal.pose.position.x = next_target.x();
         goal.pose.position.y = next_target.y();
         goal.pose.position.z = next_target.z();
-        applyGoalYaw(goal, pytVector[counts].yaw);  // 编码航点 yaw 供闭源 FSM 作末端 yaw 约束
+        applyGoalYaw(goal, pytVector[counts].yaw);
         point_pub.publish(goal);
         last_goal_pub_time_ = ros::Time::now();  // 记录本次 /goal 发布时间, 供 /goal_modified 时效过滤
         // Clear pre-alignment yaw when waypoint has no explicit yaw (yaw=-100)

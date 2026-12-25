@@ -8,7 +8,7 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O3 -Wall -g")
 
 find_package(Eigen3 REQUIRED)
 
-set(ENABLE_TCP true) # requires zmq, zmqpp 
+set(ENABLE_TCP false) # requires zmq, zmqpp 
 
 find_package(catkin REQUIRED COMPONENTS
   roscpp
@@ -33,9 +33,13 @@ include_directories(
 add_executable(bridge_node_udp
   src/bridge_node_udp.cpp 
   )
-target_link_libraries(bridge_node_udp 
+target_link_libraries(bridge_node_udp
   ${catkin_LIBRARIES}
   )
+
+install(TARGETS bridge_node_udp
+  RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
 
 if(ENABLE_TCP)
 
@@ -48,13 +52,35 @@ if(ENABLE_TCP)
     zmqpp
     )
 
+  install(TARGETS bridge_node_tcp
+    RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+  )
+
 endif(ENABLE_TCP)
 
 add_executable(traj2odom_node
   src/traj2odom_node.cpp 
   )
-target_link_libraries(traj2odom_node 
+target_link_libraries(traj2odom_node
   ${catkin_LIBRARIES}
   )
 
+#############
+## Install ##
+#############
+
+install(TARGETS traj2odom_node
+  RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
+
+install(DIRECTORY include/
+  DESTINATION ${CATKIN_GLOBAL_INCLUDE_DESTINATION}
+  FILES_MATCHING
+    PATTERN "*.h"
+    PATTERN "*.hpp"
+)
+
+install(DIRECTORY launch
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
+)
 

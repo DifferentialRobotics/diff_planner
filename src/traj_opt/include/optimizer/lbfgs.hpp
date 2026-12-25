@@ -1192,6 +1192,7 @@ namespace lbfgs
             vec2norminv(&step, d, n);
 
             k = 1;
+            bound = 0;
             end = 0;
             loop = 1;
 
@@ -1278,12 +1279,15 @@ namespace lbfgs
                     pf[k % param.past] = fx;
                 }
 
-                if (param.max_iterations != 0 && param.max_iterations < k + 1)
+                if (param.max_iterations != 0 && param.max_iterations <= k)
                 {
                     /* Maximum number of iterations. */
                     ret = LBFGSERR_MAXIMUMITERATION;
                     break;
                 }
+
+                // Advance the iteration even when the curvature update is skipped.
+                ++k;
 
                 /*
                 Update vectors s and y:
@@ -1318,8 +1322,9 @@ namespace lbfgs
                     Mathematics of Computation, Vol. 35, No. 151,
                     pp. 773--782, 1980.
                     */
-                    bound = (m <= k) ? m : k;
-                    ++k;
+                    // Only accepted (s, y) pairs contribute to the two-loop recursion.
+                    if (bound < m)
+                        ++bound;
                     end = (end + 1) % m;
 
                     j = end;

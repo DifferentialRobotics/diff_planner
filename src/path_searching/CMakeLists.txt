@@ -36,7 +36,25 @@ include_directories(
 
 add_library( path_searching 
     src/dyn_a_star.cpp
+    src/path_search.cpp
     )
 target_link_libraries( path_searching
-    ${catkin_LIBRARIES} 
-    )  
+    ${catkin_LIBRARIES}
+    )
+
+#############
+## Install ##
+#############
+
+install(TARGETS path_searching
+  ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+  LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+  RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
+
+install(DIRECTORY include/
+  DESTINATION ${CATKIN_GLOBAL_INCLUDE_DESTINATION}
+  FILES_MATCHING
+    PATTERN "*.h"
+    PATTERN "*.hpp"
+)

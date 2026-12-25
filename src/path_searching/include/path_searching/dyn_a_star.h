@@ -8,11 +8,13 @@
 #include <plan_env/grid_map.h>
 #include <queue>
 
-constexpr double inf = 1 >> 20;
+namespace path_searching
+{
+constexpr double kGridInf = 1 >> 20;
 struct GridNode;
 typedef GridNode *GridNodePtr;
 
-enum ASTAR_RET
+enum class ASTAR_RET
 {
 	SUCCESS,
 	INIT_ERR,
@@ -35,7 +37,7 @@ struct GridNode
 	};
 	Eigen::Vector3i index;
 
-	double gScore{inf}, fScore{inf};
+	double gScore{kGridInf}, fScore{kGridInf};
 	GridNodePtr cameFrom{NULL};
 };
 
@@ -118,5 +120,13 @@ inline bool AStar::Coord2Index(const Eigen::Vector3d &pt, Eigen::Vector3i &idx) 
 
 	return true;
 };
+
+} // namespace path_searching
+
+using path_searching::AStar;
+using path_searching::ASTAR_RET;
+using path_searching::GridNode;
+using path_searching::GridNodePtr;
+using path_searching::NodeComparator;
 
 #endif

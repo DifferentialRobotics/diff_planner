@@ -37,11 +37,11 @@ namespace diff_planner
     int drone_id; // A negative value indicates no received trajectories.
     int traj_id;
     double duration;
+    double traj_timeout{0.0}; // execution timeout measured from start_time
     double start_time; // world time
     double end_time;   // world time
     Eigen::Vector3d start_pos;
     double des_clearance;
-
   };
 
   typedef std::vector<LocalTrajData> SwarmTrajData;
@@ -51,15 +51,18 @@ namespace diff_planner
   public:
     GlobalTrajData global_traj;
     LocalTrajData local_traj;
+    LocalTrajData yaw_traj;
     SwarmTrajData swarm_traj;
 
     TrajContainer()
     {
       local_traj.traj_id = 0;
+      yaw_traj.traj_id = 0;
     }
     ~TrajContainer() {}
 
-    void setGlobalTraj(const poly_traj::Trajectory &trajectory, const double &world_time)
+    void setGlobalTraj(const poly_traj::Trajectory &trajectory, const double &world_time,
+                       const bool reset_local_traj = true)
     {
       global_traj.traj = trajectory;
       global_traj.duration = trajectory.getTotalDuration();
@@ -67,20 +70,40 @@ namespace diff_planner
       global_traj.glb_t_of_lc_tgt = world_time;
       global_traj.last_glb_t_of_lc_tgt = -1.0;
 
-      local_traj.drone_id = -1;
-      local_traj.duration = 0.0;
-      local_traj.traj_id = 0;
+      if (reset_local_traj)
+      {
+        local_traj.drone_id = -1;
+        local_traj.duration = 0.0;
+        local_traj.traj_id = 0;
+      }
     }
 
-    void setLocalTraj(const poly_traj::Trajectory &trajectory, const PtsChk_t &pts_to_chk, const double &world_time, const int drone_id = -1)
+    void setLocalTraj(const poly_traj::Trajectory &trajectory, const PtsChk_t &pts_to_chk,
+                      const double &world_time, const int drone_id = -1,
+                      const double traj_timeout = -1.0)
     {
       local_traj.drone_id = drone_id;
       local_traj.traj_id++;
       local_traj.duration = trajectory.getTotalDuration();
+      local_traj.traj_timeout = traj_timeout > 0.0 && traj_timeout <= local_traj.duration
+                                    ? traj_timeout
+                                    : local_traj.duration;
       local_traj.start_pos = trajectory.getJuncPos(0);
       local_traj.start_time = world_time;
       local_traj.traj = trajectory;
       local_traj.pts_chk = pts_to_chk;
+    }
+
+    void setYawTraj(const poly_traj::Trajectory &trajectory, const double &world_time,
+                    const int drone_id = -1)
+    {
+      yaw_traj.drone_id = drone_id;
+      yaw_traj.traj_id++;
+      yaw_traj.duration = trajectory.getTotalDuration();
+      yaw_traj.traj_timeout = yaw_traj.duration;
+      yaw_traj.start_pos = trajectory.getJuncPos(0);
+      yaw_traj.start_time = world_time;
+      yaw_traj.traj = trajectory;
     }
 
   };
@@ -89,15 +112,29 @@ namespace diff_planner
   {
     /* planning algorithm parameters */
     double max_vel_, max_acc_;     // physical limits
+    double max_yaw_rate_;
+    double touch_goal_dist_;
+    double executable_endpoint_tolerance_;
+    double terminal_yaw_tolerance_;
     double polyTraj_piece_length;  // distance between adjacient B-spline control points
     double feasibility_tolerance_; // permitted ratio of vel/acc exceeding limits
-    double planning_horizen_;
+    double planning_horizon_;
     bool use_multitopology_trajs;
-    bool touch_goal;
+    bool catch_goal;
     int drone_id; // single drone: drone_id <= -1, swarm: drone_id >= 0
+    double drone_obs_radius;
+    double avoid_unknown_path_length;
+    double path_warmup_length;
+    double corridor_bound_dis;
+    double corridor_seed_line_max_length;
+    int corridor_iris_iter_num;
+    bool use_corridor_unknown_avoid;
+    bool use_unknown;
+    double replan_forward_dt_;
+    double local_target_free_snap_max_dist_;
 
-    /* processing time */
-    double time_search_ = 0.0;
+        /* processing time */
+        double time_search_ = 0.0;
     double time_optimize_ = 0.0;
     double time_adjust_ = 0.0;
   };
